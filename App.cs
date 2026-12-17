@@ -2,12 +2,15 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 static class Windows {
     [DllImport("kernel32.dll")] internal static extern long GetTickCount64();
+    [DllImport("kernel32.dll")] internal static extern bool QueryUnbiasedInterruptTime(out long time);
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Input input);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr handle,out uint pid);
@@ -41,12 +44,32 @@ partial class MainWindow : Form {
     readonly Timer sample=new Timer { Interval=1000 }, frame=new Timer { Interval=40 };
     readonly Stopwatch clock=Stopwatch.StartNew();
     readonly bool windows=Environment.OSVersion.Platform==PlatformID.Win32NT;
-    long uptime, lastClick=-10000;
+    long uptime, lastClick=-10000, lastAwakeTick=-1, awakeTime;
+    DateTime awakeStart;
+    bool asleep, logOk, released, lastUnbiased;
+    int refreshIn;
+    readonly Radio radio=new Radio();
+    readonly NotifyIcon tray=new NotifyIcon();
+    readonly ContextMenuStrip menu=new ContextMenuStrip();
+    readonly Bitmap sprite, squint;
+    readonly Icon smallIcon;
     DateTime now;
     bool startup, saveError;
     int hover=-1, selected=-1, seconds;
-    readonly Rectangle[] targets={ new Rectangle(103,201,272,168), new Rectangle(24,539,160,50),
-        new Rectangle(227,539,275,50), new Rectangle(552,539,345,50) };
+    int tab, station, page;
+    bool expanded, showAwake;
+    const int Rows=8;
+    List<Interval> Sessions { get { return showAwake ? desk.History.Awake : desk.History.Boots; } }
+    readonly Rectangle[] targets={ new Rectangle(100,166,272,197), new Rectangle(24,539,160,50),
+        new Rectangle(227,539,275,50), new Rectangle(552,539,345,50),
+        new Rectangle(32,78,142,40), new Rectangle(184,78,142,40), new Rectangle(336,78,142,40),
+        new Rectangle(464,297,425,213), new Rectangle(53,456,300,50), new Rectangle(364,456,58,50),
+        new Rectangle(52,147,204,39), new Rectangle(266,147,215,39),
+        new Rectangle(610,459,109,38), new Rectangle(729,459,109,38),
+        Rectangle.Empty,Rectangle.Empty,Rectangle.Empty,Rectangle.Empty,Rectangle.Empty,
+        Rectangle.Empty,Rectangle.Empty,Rectangle.Empty,Rectangle.Empty,Rectangle.Empty,
+        new Rectangle(472,310,170,48), new Rectangle(653,310,188,48),
+        new Rectangle(472,398,50,42), new Rectangle(791,398,50,42) };
 
     [STAThread] static void Main() {
         bool first;
@@ -59,6 +82,19 @@ partial class MainWindow : Form {
     }
     public MainWindow() {
         desk=Desk.Load(file);
+        for(int i=0;i<10;i++) targets[14+i]=new Rectangle(48,155+i*34,371,32);
+        var assembly=typeof(MainWindow).Assembly;
+        using(var stream=assembly.GetManifestResourceStream("Kirpich.png"))
+        using(var image=Image.FromStream(stream)) sprite=new Bitmap(image);
+        squint=Squint(sprite);
+        using(var stream=assembly.GetManifestResourceStream("Kirpich.ico")) {
+            Icon=new Icon(stream,32,32);
+            stream.Position=0; smallIcon=new Icon(stream,16,16);
+        }
+        menu.Items.Add("Открыть",null,delegate { RestoreWindow(); });
+        menu.Items.Add("Выход",null,delegate { Close(); });
+        tray.Icon=smallIcon; tray.Text="KirpichDesk • Кирпич"; tray.ContextMenuStrip=menu;
+        tray.MouseClick+=delegate(object sender,MouseEventArgs e) { if(e.Button==MouseButtons.Left) RestoreWindow(); };
         Text="KirpichDesk  •  Кирпич";
         FormBorderStyle=FormBorderStyle.FixedSingle; MaximizeBox=false;
         StartPosition=FormStartPosition.CenterScreen;
@@ -66,18 +102,93 @@ partial class MainWindow : Form {
         BackColor=Rgb(0x291e2b);
         if(windows) try { startup=Windows.Startup(null); } catch(Exception) { Text+=" — автозапуск недоступен"; }
         wall=Wall();
+        logOk=windows && PowerLog.Read(desk.History,2048);
+        var boot=Desk.Boot(DateTime.UtcNow,windows ? Windows.GetTickCount64() : 0);
+        var last=desk.History.Boots.LastOrDefault();
+        if(last==null || !last.Open || last.Start<boot.AddMinutes(-2)) {
+            if(last!=null && last.End>boot) boot=DateTime.UtcNow;
+            desk.History.Add(boot,Power.Boot);
+        }
+        EnsureAwake();
         UpdateClock();
-        sample.Tick+=delegate { UpdateClock(); if(++seconds%15==0 && desk.Enabled) Save(); };
+        Save();
+        sample.Tick+=delegate {
+            if(refreshIn>0 && --refreshIn==0) {
+                logOk=windows && PowerLog.Read(desk.History,48);
+                if(!asleep) EnsureAwake();
+                Save();
+            }
+            UpdateClock(); radio.Poll();
+            if(++seconds%15==0 && (desk.Enabled || desk.Level>0)) Save();
+        };
         frame.Tick+=delegate {
             if(!desk.Snow && clock.ElapsedMilliseconds-lastClick>850) frame.Stop();
-            if(WindowState!=FormWindowState.Minimized) Invalidate();
+            if(Visible) Invalidate();
         };
         sample.Start(); frame.Enabled=desk.Snow;
     }
+    void RestoreWindow() {
+        WindowState=FormWindowState.Normal; Show(); Activate(); tray.Visible=false;
+        if(desk.Snow) frame.Start();
+    }
+    protected override void OnResize(EventArgs e) {
+        base.OnResize(e);
+        if(!released && WindowState==FormWindowState.Minimized && tray.Icon!=null) {
+            tray.Visible=true; Hide(); frame.Stop();
+        }
+    }
+    void EnsureAwake() {
+        var current=desk.History.Awake.LastOrDefault();
+        if(current==null || !current.Open) desk.History.Add(DateTime.UtcNow,Power.Wake);
+    }
+    protected override void WndProc(ref Message m) {
+        if(m.Msg==0x218 && desk!=null) { // WM_POWERBROADCAST
+            int code=m.WParam.ToInt32();
+            if(code==4 || code==7 || code==18 || code==6) {
+                if(code==4) {
+                    UpdateClock(); asleep=true;
+                    desk.History.Add(DateTime.UtcNow,Power.Sleep);
+                } else {
+                    if(asleep) {
+                        desk.History.Add(DateTime.UtcNow,Power.Wake);
+                        asleep=false; refreshIn=6;
+                    }
+                    UpdateClock(); refreshIn=6;
+                }
+                desk.BreakSample();
+                Save();
+            }
+        }
+        base.WndProc(ref m);
+    }
     void UpdateClock() {
-        uptime=windows ? Windows.GetTickCount64() : clock.ElapsedMilliseconds;
+        long tick=windows ? Windows.GetTickCount64() : clock.ElapsedMilliseconds;
+        long raw=0;
+        bool unbiased=windows && Windows.QueryUnbiasedInterruptTime(out raw);
+        long awakeTick=unbiased ? raw/10000 : tick;
+        long delta=lastAwakeTick<0 || unbiased!=lastUnbiased ? 0 : Math.Max(0,awakeTick-lastAwakeTick);
+        long gap=tick-uptime;
+        if(lastAwakeTick>=0 && (unbiased ? lastUnbiased && gap-delta>2000 : gap>5000)) {
+            if(asleep) {
+                // The suspend broadcast arrived, but the resume broadcast was lost.
+                asleep=false; EnsureAwake(); refreshIn=5;
+            } else if(refreshIn==0) {
+                desk.History.Add(DateTime.UtcNow.AddMilliseconds(-gap),Power.Sleep);
+                desk.History.Add(DateTime.UtcNow,Power.Wake); refreshIn=5;
+            }
+            if(!unbiased) delta=0;
+        }
+        if(!asleep) {
+            desk.Earn(delta);
+            var current=desk.History.Awake.LastOrDefault();
+            if(current!=null && current.Open && current.Start!=awakeStart) {
+                awakeStart=current.Start;
+                awakeTime=Math.Max(0,Math.Min(awakeTick,(long)(DateTime.UtcNow-awakeStart).TotalMilliseconds));
+            } else awakeTime+=delta;
+        }
+        lastAwakeTick=awakeTick; lastUnbiased=unbiased; uptime=tick;
         now=Desk.Moscow(DateTime.UtcNow);
-        uint idle=desk.Enabled && windows ? Windows.Idle(uptime) : uint.MaxValue;
+        uint idle=desk.Enabled && windows && !asleep ? Windows.Idle(uptime) : uint.MaxValue;
         desk.Sample(now,uptime,idle,idle<=60000 ? Windows.Foreground() : null);
         Invalidate();
     }
@@ -89,13 +200,26 @@ partial class MainWindow : Form {
         Invalidate();
     }
     protected override void OnFormClosing(FormClosingEventArgs e) {
-        Save(); base.OnFormClosing(e);
+        UpdateClock(); Save(); base.OnFormClosing(e);
     }
     protected override void Dispose(bool disposing) {
-        if(disposing) { sample.Dispose(); frame.Dispose(); if(wall!=null) wall.Dispose(); }
+        if(disposing && !released) {
+            released=true;
+            sample.Dispose(); frame.Dispose(); radio.Dispose(); tray.Visible=false; tray.Dispose(); menu.Dispose();
+            if(wall!=null) { wall.Dispose(); sprite.Dispose(); squint.Dispose(); smallIcon.Dispose(); Icon.Dispose(); }
+        }
         base.Dispose(disposing);
     }
-    int Hit(Point pt) { return Array.FindIndex(targets,r=>r.Contains(pt)); }
+    int[] Actions() {
+        var ids=new List<int>{4,5,6};
+        if(tab==0) ids.AddRange(new[]{0,8,9,7});
+        else ids.AddRange(tab==1 ? Enumerable.Range(10,4) : Enumerable.Range(14,14));
+        ids.AddRange(new[]{1,2,3}); return ids.ToArray();
+    }
+    int Hit(Point pt) {
+        foreach(int id in Actions()) if(targets[id].Contains(pt)) return id;
+        return -1;
+    }
     protected override void OnMouseMove(MouseEventArgs e) {
         int i=Hit(e.Location);
         if(hover!=i) { hover=i; Cursor=i<0 ? Cursors.Default : Cursors.Hand; Invalidate(); }
@@ -106,13 +230,17 @@ partial class MainWindow : Form {
     }
     protected override bool ProcessCmdKey(ref Message msg, Keys key) {
         if(key==Keys.Tab || key==(Keys.Shift|Keys.Tab)) {
-            selected=key==Keys.Tab ? (selected+1)%4 : (selected<1 ? 3 : selected-1);
+            var ids=Actions(); int pos=Array.IndexOf(ids,selected);
+            selected=ids[(Math.Max(-1,pos)+(key==Keys.Tab ? 1 : pos<0 ? 0 : -1)+ids.Length)%ids.Length];
             Invalidate(); return true;
         }
-        if(key==Keys.Enter || key==Keys.Space) { ActivateTarget(Math.Max(0,selected)); return true; }
+        if(key==Keys.Escape && expanded) { ActivateTarget(7); return true; }
+        if(key==Keys.Enter || key==Keys.Space) { ActivateTarget(selected<0 ? (tab==0 ? 0 : tab+4) : selected); return true; }
         return base.ProcessCmdKey(ref msg,key);
     }
     void ActivateTarget(int id) {
+        if(id>=4 && id<=6) { tab=id-4; expanded=false; targets[7]=new Rectangle(464,297,425,213); hover=-1; Invalidate(); return; }
+        if(id>=14 && id<24) { station=id-14; Invalidate(); return; }
         switch(id) {
             case 0: desk.Click(); lastClick=clock.ElapsedMilliseconds; frame.Start(); break;
             case 1: desk.Snow=!desk.Snow; frame.Start(); break;
@@ -123,6 +251,21 @@ partial class MainWindow : Form {
                 try { if(windows) startup=Windows.Startup(!startup); }
                 catch(Exception) { MessageBox.Show(this,"Не удалось изменить автозапуск.","KirpichDesk"); }
                 break;
+            case 7:
+                expanded=!expanded; targets[7]=expanded ? new Rectangle(464,124,425,386) : new Rectangle(464,297,425,213); break;
+            case 8:
+                UpdateClock();
+                if(!desk.Buy()) MessageBox.Show(this,"Недостаточно монет. Нажмите на кирпич, чтобы заработать ещё.","Вложение");
+                break;
+            case 9:
+                if(MessageBox.Show(this,"Обнулить баланс и все вложения? Вернуть их будет нельзя.","Корзина",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes) desk.Reset();
+                break;
+            case 10: case 11: showAwake=id==11; page=0; break;
+            case 12: page=Math.Max(0,page-1); break;
+            case 13: if((page+1)*Rows<Sessions.Count) page++; break;
+            case 24: radio.Play(station); break;
+            case 25: radio.Pause(); break;
+            case 26: case 27: radio.Adjust(id==26 ? -5 : 5); break;
             default: return;
         }
         Save();
