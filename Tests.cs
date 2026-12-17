@@ -9,6 +9,12 @@ class Tests {
         checks++;
     }
     static void Main() {
+        Check(!Radio.Valid("file:///local") && Radio.Valid("https://example.org/live"),"stream scheme");
+        using(var q=new Radio()) {
+            Check(q.Names.Count==10,"catalog");
+            q.Adjust(200); Check(q.Volume==100,"slider");
+            q.Adjust(-200); Check(q.Volume==0,"mute");
+        }
         var utc = new DateTime(2026,12,31,21,0,0,DateTimeKind.Utc);
         var now = Desk.Moscow(utc);
         Check(now == new DateTime(2027,1,1), "Moscow midnight");

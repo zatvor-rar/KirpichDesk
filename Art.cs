@@ -79,7 +79,7 @@ partial class MainWindow {
     void Brick(Graphics g,long age) {
         using(var b=new SolidBrush(Color.FromArgb(110,16,10,22))) g.FillEllipse(b,108,338,260,26);
         int bounce=age<300 ? (int)(15*Math.Sin(age*Math.PI/300)) : 0;
-        g.DrawImageUnscaled(age<245 ? squint : sprite,108,132-bounce-(hover==0 ? 5 : 0));
+        Dress(g,108,132-bounce-(hover==0 ? 5 : 0),256,age<245);
         if(age<800) LabelAt(g,"+1",352,232-(int)(age/12),72,30,Gold,true,StringAlignment.Center);
     }
     void Switch(Graphics g,int i,string text,bool on) {
@@ -100,9 +100,10 @@ partial class MainWindow {
             Dot(g,Color.FromArgb(100+i%4*35,Color.White),x,y,1+i%3);
         }
         ButtonAt(g,4,"Кирпич",tab==0); ButtonAt(g,5,"Сеансы",tab==1); ButtonAt(g,6,"Радио",tab==2);
-        LabelAt(g,"МОСКВА   /   UTC+3",502,98,197,15,Gold,true,StringAlignment.Far);
+        LabelAt(g,"МОСКВА   /   UTC+3",587,98,132,12,Gold,true,StringAlignment.Far);
         LabelAt(g,now.ToString("HH:mm:ss"),702,97,181,33,Cream,true,StringAlignment.Far);
-        if(tab==0) Dashboard(g,ms); else if(tab==1) SessionPage(g); else RadioPage(g);
+        ButtonAt(g,28,"Хайп",tab==3);
+        if(tab==3) Lounge(g,ms); else if(tab==0) Dashboard(g,ms); else if(tab==1) SessionPage(g); else RadioPage(g);
         Box(g,Rgb(0x15141f),0,528,920,82,8);
         Switch(g,1,"Снег",desk.Snow); Switch(g,2,"Учёт активности",desk.Enabled); Switch(g,3,"Автозапуск при входе в Windows",startup);
         if(selected>=0) using(var pen=new Pen(Cream,2)) { pen.DashStyle=DashStyle.Dot; g.DrawRectangle(pen,targets[selected]); }
@@ -115,18 +116,18 @@ partial class MainWindow {
         LabelAt(g,text,r.X+4,r.Y+r.Height/2,r.Width-8,16,on ? Panel : Cream,true,StringAlignment.Center);
     }
     void Dashboard(Graphics g,long ms) {
-        LabelAt(g,"Здравствуйте, Кирпич!",22,141,426,21,Cream,true,StringAlignment.Center);
+        if((bits&1)==0) LabelAt(g,"Здравствуйте, Кирпич!",22,141,426,21,Cream,true,StringAlignment.Center);
         Brick(g,ms-lastClick);
         Box(g,Panel,53,367,369,77,18);
         Dot(g,Rgb(0xe98e36),87,392,17); Dot(g,Gold,87,389,16); Dot(g,Rgb(0xf4a637),87,389,12);
         LabelAt(g,"К",69,389,36,18,Cream,true,StringAlignment.Center);
         LabelAt(g,desk.Coins.ToString("N0"),115,389,288,25,Gold,true);
         LabelAt(g,"+1 за клик     /     +"+desk.Level+" каждые 5 с",59,422,355,16,Mint,true,StringAlignment.Center);
-        ButtonAt(g,8,"Вложить "+desk.Price+"   •   +"+(desk.Level+1L)+" / 5 с",desk.Coins>=desk.Price);
+        ButtonAt(g,8,"Вложить "+desk.Price+"   •   +1 / 5 с",false);
         ButtonAt(g,9,"");
         using(var p=new Pen(Rgb(0xff9383),2)) {
-            g.DrawRectangle(p,386,475,14,16); g.DrawLine(p,383,471,403,471); g.DrawLine(p,390,468,396,468);
-            g.DrawLine(p,391,478,391,488); g.DrawLine(p,395,478,395,488);
+            g.DrawRectangle(p,371,475,14,16); g.DrawLine(p,368,471,388,471); g.DrawLine(p,375,468,381,468);
+            g.DrawLine(p,376,478,376,488); g.DrawLine(p,380,478,380,488);
         }
         if(expanded) { Ranking(g); return; }
         Box(g,Panel,464,130,425,154,22);
@@ -171,37 +172,43 @@ partial class MainWindow {
     static string Stamp(DateTime utc) { return Desk.Moscow(utc).ToString("dd.MM.yyyy  HH:mm:ss"); }
     void SessionPage(Graphics g) {
         Box(g,Panel,31,130,858,380,20);
-        ButtonAt(g,10,"Запуск → выключение",!showAwake); ButtonAt(g,11,"Пробуждение → сон",showAwake);
-        LabelAt(g,"Сейчас без сна   "+Desk.Duration(awakeTime),487,166,370,19,Mint,true,StringAlignment.Far);
-        LabelAt(g,"НАЧАЛО  /  МСК",64,209,230,14,Gold,true);
-        LabelAt(g,"КОНЕЦ  /  МСК",345,209,230,14,Gold,true);
+        ButtonAt(g,10,"Работа Windows",!showAwake); ButtonAt(g,11,"Без сна",showAwake);
+        LabelAt(g,(showAwake ? "Без сна   " : "С запуска   ")+Desk.Duration(showAwake ? awakeTime : uptime),487,166,370,19,Mint,true,StringAlignment.Far);
+        LabelAt(g,showAwake ? "ПРОБУЖДЕНИЕ  /  МСК" : "ЗАПУСК  /  МСК",64,209,230,14,Gold,true);
+        LabelAt(g,showAwake ? "СОН  /  МСК" : "ВЫКЛЮЧЕНИЕ  /  МСК",345,209,230,14,Gold,true);
         LabelAt(g,"ДЛИТЕЛЬНОСТЬ",642,209,212,14,Gold,true,StringAlignment.Far);
         var list=Sessions;
         page=Math.Min(page,Math.Max(0,(list.Count-1)/Rows));
         for(int i=0;i<Rows;i++) {
             int index=list.Count-1-page*Rows-i; if(index<0) break;
-            var row=list[index]; int y=238+i*28;
+            var row=list[index]; int y=246+i*37;
+            Box(g,Rgb(row.Open ? 0x20363b : i%2==0 ? 0x302637 : 0x242131),50,y-16,820,33,8);
+            Dot(g,row.Open ? Mint : row.Interrupted ? Gold : Soft,66,y,4);
             var color=row.Open ? Mint : Cream;
-            LabelAt(g,Stamp(row.Start),64,y,264,16,color);
-            LabelAt(g,row.Open ? "Сейчас" : row.Interrupted ? "Нет записи" : Stamp(row.End.Value),345,y,274,16,color);
+            LabelAt(g,Stamp(row.Start),82,y,264,16,color);
+            LabelAt(g,row.Open ? "Сейчас" : row.Interrupted ? "Завершение неизвестно" : Stamp(row.End.Value),345,y,274,16,color);
             long elapsed=Math.Max(0,(long)((row.End??DateTime.UtcNow)-row.Start).TotalMilliseconds);
             LabelAt(g,row.Interrupted ? "—" : Desk.Duration(row.Open && showAwake ? awakeTime : elapsed),614,y,240,16,color,true,StringAlignment.Far);
         }
+        if(list.Count==0) LabelAt(g,"Здесь появятся сеансы Windows",80,326,760,19,Soft,true,StringAlignment.Center);
         LabelAt(g,(logOk ? "Журнал Windows" : "Оценка • журнал недоступен")+"    /    Стр. "+(page+1)+" из "+Math.Max(1,(list.Count+Rows-1)/Rows),61,478,530,15,Soft);
         ButtonAt(g,12,"‹ Новее"); ButtonAt(g,13,"Старее ›");
     }
     void RadioPage(Graphics g) {
         Box(g,Panel,31,130,405,380,20); Box(g,Panel,450,130,439,380,20);
-        for(int i=0;i<10;i++) ButtonAt(g,14+i,Radio.Stations[i,0],station==i);
-        LabelAt(g,"РАДИО    /    WINDOWS MEDIA PLAYER",472,167,395,15,Gold,true);
-        LabelAt(g,Radio.Stations[station,0],472,207,395,23,Cream,true);
-        LabelAt(g,radio.Status,472,249,395,16,Mint,true);
-        if(radio.Current>=0) LabelAt(g,"Поток: "+Radio.Stations[radio.Current,0],472,277,396,15,Soft);
-        ButtonAt(g,24,"Играть",true); ButtonAt(g,25,radio.Paused ? "Продолжить" : "Пауза");
+        for(int i=0;i<10 && i+offset<radio.Names.Count;i++) ButtonAt(g,14+i,radio.Names[offset+i],station==offset+i);
+        ButtonAt(g,32,"‹"); ButtonAt(g,33,"›");
+        LabelAt(g,(offset/10+1)+" / "+((radio.Names.Count+9)/10),140,477,190,16,Soft,true,StringAlignment.Center);
+        LabelAt(g,"РАДИО    /    VLC 3",472,167,395,15,Gold,true);
+        LabelAt(g,radio.Names[station],472,207,395,23,Cream,true);
+        LabelAt(g,radio.Status,472,249,395,14,Mint,true);
+        if(radio.Current>=0) LabelAt(g,"Поток: "+radio.Names[radio.Current],472,277,396,15,Soft);
+        ButtonAt(g,24,radio.Links[station]=="https://radioshanson.ru/" ? "На сайт ↗" : "Играть",true); ButtonAt(g,25,radio.Paused ? "Продолжить" : "Пауза");
         ButtonAt(g,26,"−"); ButtonAt(g,27,"+");
         LabelAt(g,"Громкость   "+radio.Volume+" %",522,407,269,16,Cream,true,StringAlignment.Center);
         Box(g,Rgb(0x43354a),544,427,225,6,3);
-        if(radio.Volume>0) Box(g,Mint,544,427,225*radio.Volume/100,6,3);
-        LabelAt(g,"Для некоторых потоков нужен кодек, например Ogg.",472,476,401,15,Soft);
+        if(radio.Volume>2) Box(g,Mint,544,427,225*radio.Volume/100,6,3);
+        Dot(g,Cream,544+225*radio.Volume/100,430,10);
+        ButtonAt(g,30,"+ Добавить"); ButtonAt(g,31,"Изменить");
     }
 }
